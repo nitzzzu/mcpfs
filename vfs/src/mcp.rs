@@ -41,6 +41,10 @@ const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// Environment variable that sets the tool-call deadline in seconds.
+pub(crate) const TOOL_TIMEOUT_ENV: &str = "MCPFS_TOOL_TIMEOUT";
+/// Default tool-call deadline. Tools may wait on slow backends or human approval.
+const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) type Client = Peer<RoleClient>;
@@ -791,16 +795,46 @@ fn resource_data(
     })
 }
 
+/// The tool-call deadline: `MCPFS_TOOL_TIMEOUT` seconds, or the default when unset or invalid.
+pub(crate) fn tool_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| parse_tool_timeout(std::env::var(TOOL_TIMEOUT_ENV).ok().as_deref()))
+}
+
+fn parse_tool_timeout(value: Option<&str>) -> Duration {
+    match value.map(str::trim).filter(|value| !value.is_empty()) {
+        None => DEFAULT_TOOL_TIMEOUT,
+        Some(value) => match value.parse::<u64>() {
+            Ok(secs) if secs > 0 => Duration::from_secs(secs),
+            _ => {
+                eprintln!(
+                    "mcpfs: ignoring invalid {TOOL_TIMEOUT_ENV}={value:?}; using {}s",
+                    DEFAULT_TOOL_TIMEOUT.as_secs()
+                );
+                DEFAULT_TOOL_TIMEOUT
+            }
+        },
+    }
+}
+
 /// Perform one tool call and serialize the selected payload for the mount.
 pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
 ) -> Result<ToolOutput> {
+    call_with_timeout(client, name, args, tool_timeout()).await
+}
+
+async fn call_with_timeout(
+    client: &Client,
+    name: &str,
+    args: Map<String, Value>,
+    deadline: Duration,
+) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
-    else {
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await? else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
     tokio::task::spawn_blocking(move || {
@@ -964,6 +998,15 @@ mod tests {
     }
 
     #[test]
+    fn tool_timeout_parses_seconds_and_falls_back() {
+        assert_eq!(parse_tool_timeout(None), DEFAULT_TOOL_TIMEOUT);
+        assert_eq!(parse_tool_timeout(Some("")), DEFAULT_TOOL_TIMEOUT);
+        assert_eq!(parse_tool_timeout(Some(" 600 ")), Duration::from_secs(600));
+        assert_eq!(parse_tool_timeout(Some("0")), DEFAULT_TOOL_TIMEOUT);
+        assert_eq!(parse_tool_timeout(Some("soon")), DEFAULT_TOOL_TIMEOUT);
+    }
+
+    #[test]
     fn streamable_http_timeout_releases_the_post_slot() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
@@ -981,7 +1024,10 @@ mod tests {
                 .unwrap();
             let client = service.peer();
             let stalled = timeout(Duration::from_secs(10), lines.next_line());
-            let (result, marker) = tokio::join!(call(client, "do_stuff", Map::new()), stalled);
+            let (result, marker) = tokio::join!(
+                call_with_timeout(client, "do_stuff", Map::new(), REQUEST_TIMEOUT),
+                stalled
+            );
             assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
             let Err(error) = result else {
                 panic!("expected the tool call to time out");
